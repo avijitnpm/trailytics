@@ -1,0 +1,5 @@
+"""Trailytics Branded UI Gateway package."""
+
+from gateway.app import app, create_app
+
+__all__ = ["app", "create_app"]

@@ -1,0 +1,31 @@
+/* Trailytics UI Gateway Theme & Vendor Clutter Suppression */
+
+a[href*="arize.com" i],
+a[href*="github.com/Arize-ai" i],
+a[href*="docs.arize.com" i],
+a[href*="slack" i],
+a[href*="discord" i],
+[data-testid*="feedback" i],
+[aria-label*="feedback" i],
+button[aria-label*="PXI" i],
+a[aria-label*="PXI" i],
+[data-testid*="pxi" i] {
+  display: none !important;
+}
+
+.trailytics-brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px;
+  text-decoration: none;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.trailytics-brand-logo {
+  height: 28px;
+  width: auto;
+  display: block;
+  object-fit: contain;
+}

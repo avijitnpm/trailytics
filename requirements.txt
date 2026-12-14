@@ -1,0 +1,13 @@
+arize-phoenix
+arize-phoenix-otel
+arize-phoenix-client
+opentelemetry-api
+opentelemetry-sdk
+openinference-instrumentation-google-genai
+google-genai
+fastapi
+uvicorn[standard]
+httpx
+websockets
+python-dotenv
+pandas
