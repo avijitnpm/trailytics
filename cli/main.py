@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from trailytics import Client, get_config
 
@@ -51,12 +51,75 @@ def _wait_http_200(
     raise TimeoutError(f"Timed out after {timeout_s}s waiting for {name} at {url}")
 
 
-def _terminate_process_group(proc: subprocess.Popen[str] | None) -> None:
-    """Gracefully terminate a managed process group (SIGTERM -> SIGKILL fallback)."""
+def _configure_console_encoding() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Windows cp1252 terminals never fail."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except Exception:
+            pass
+
+
+def _resolve_collector_cmd(collector_port: int) -> list[str]:
+    """Resolve the collector CLI command cross-platform (handles .exe on Windows)."""
+    _ = collector_port  # Passed via PHOENIX_PORT env var (serve accepts no --port flag).
+    scripts_dir = str(Path(sys.executable).parent)
+    collector_exe = shutil.which("phoenix", path=scripts_dir)
+    if collector_exe:
+        return [collector_exe, "serve"]
+    return [sys.executable, "-m", "phoenix.server.main", "serve"]
+
+
+def _spawn_service(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    stdout: Any,
+    stderr: Any,
+) -> subprocess.Popen[str]:
+    """Spawn a managed subprocess in its own process group across POSIX and Windows."""
+    kwargs: dict[str, Any] = {
+        "env": env,
+        "stdout": stdout,
+        "stderr": stderr,
+        "text": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _terminate_service(proc: subprocess.Popen[str] | None) -> None:
+    """Gracefully terminate a managed process tree on both POSIX and Windows."""
     if proc is None or proc.poll() is not None:
         return
+
+    if os.name == "nt":
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
     except OSError:
         proc.terminate()
     try:
@@ -65,10 +128,32 @@ def _terminate_process_group(proc: subprocess.Popen[str] | None) -> None:
     except subprocess.TimeoutExpired:
         pass
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except OSError:
         proc.kill()
-    proc.wait(timeout=5.0)
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _register_stop_signals(handler: Any) -> None:
+    """Register shutdown signal handlers safely across POSIX and Windows."""
+    signal.signal(signal.SIGINT, handler)
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+
+
+def _serve_hint() -> str:
+    """Return the platform-appropriate command hint for starting the collector."""
+    if os.name == "nt":
+        return r".venv\Scripts\trailytics.exe serve"
+    return ".venv/bin/trailytics serve"
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -82,10 +167,6 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     collector_url = f"http://localhost:{collector_port}"
     ui_url = f"http://localhost:{ui_port}"
 
-    bin_dir = Path(sys.executable).parent
-    collector_bin = bin_dir / "phoenix"
-    uvicorn_bin = bin_dir / "uvicorn"
-
     collector_proc: subprocess.Popen[str] | None = None
     gateway_proc: subprocess.Popen[str] | None = None
     collector_log_fh = None
@@ -95,8 +176,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         nonlocal stop_requested
         stop_requested = True
 
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    _register_stop_signals(_handle_signal)
 
     try:
         child_env = os.environ.copy()
@@ -108,18 +188,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         child_env["TRAILYTICS_DATA_DIR"] = str(data_dir)
 
         if not _is_port_open(collector_port):
+            collector_cmd = _resolve_collector_cmd(collector_port)
             collector_log_fh = open(".trailytics_collector.log", "w", encoding="utf-8")
-            collector_proc = subprocess.Popen(
-                [str(collector_bin), "serve"],
+            collector_proc = _spawn_service(
+                collector_cmd,
                 env=child_env,
                 stdout=collector_log_fh,
                 stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,
             )
             _wait_http_200(
                 collector_url,
-                timeout_s=45.0,
+                timeout_s=90.0,
                 proc=collector_proc,
                 name="Trailytics Telemetry Collector",
             )
@@ -127,7 +206,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             _wait_http_200(collector_url, timeout_s=5.0, name="Trailytics Telemetry Collector")
 
         gateway_cmd = [
-            str(uvicorn_bin),
+            sys.executable,
+            "-m",
+            "uvicorn",
             "gateway.app:app",
             "--host",
             "127.0.0.1",
@@ -140,17 +221,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         gateway_env = child_env.copy()
         gateway_env["TRAILYTICS_DISABLE_TRACING"] = "1"
 
-        gateway_proc = subprocess.Popen(
+        gateway_proc = _spawn_service(
             gateway_cmd,
             env=gateway_env,
             stdout=subprocess.DEVNULL if args.headless else None,
             stderr=subprocess.STDOUT if args.headless else None,
-            text=True,
-            start_new_session=True,
         )
         _wait_http_200(
             ui_url,
-            timeout_s=15.0,
+            timeout_s=25.0,
             proc=gateway_proc,
             name="Trailytics Branded Gateway",
         )
@@ -174,10 +253,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             time.sleep(0.25)
     finally:
         print("\nShutting down Trailytics services...", flush=True)
-        _terminate_process_group(gateway_proc)
-        _terminate_process_group(collector_proc)
-        if collector_log_fh is not None:
-            collector_log_fh.close()
+        try:
+            _terminate_service(gateway_proc)
+        finally:
+            try:
+                _terminate_service(collector_proc)
+            finally:
+                if collector_log_fh is not None:
+                    try:
+                        collector_log_fh.close()
+                    except OSError:
+                        pass
         print("Trailytics shutdown complete.", flush=True)
 
     return 0
@@ -190,7 +276,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     if not client.health_check():
         print(
             f"Trailytics collector is not running at {cfg.endpoint}.\n"
-            "Start it in another terminal first with: .venv/bin/trailytics serve",
+            f"Start it in another terminal first with: {_serve_hint()}",
             file=sys.stderr,
         )
         return 1
@@ -251,7 +337,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if not client.health_check():
         print(
             f"Trailytics collector is not running at {cfg.endpoint}.\n"
-            "Start it in another terminal first with: .venv/bin/trailytics serve",
+            f"Start it in another terminal first with: {_serve_hint()}",
             file=sys.stderr,
         )
         return 1
@@ -284,17 +370,34 @@ def _cmd_clean(args: argparse.Namespace) -> int:
             print("Clean cancelled.")
             return 0
 
+    failed = False
     if data_dir.exists():
-        shutil.rmtree(data_dir)
-        print(f"Removed data directory: {data_dir}")
+        try:
+            shutil.rmtree(data_dir)
+            print(f"Removed data directory: {data_dir}")
+        except PermissionError as exc:
+            print(
+                f"Could not delete '{data_dir}' because a file is locked ({exc}). "
+                "Stop all running Trailytics services and try again.",
+                file=sys.stderr,
+            )
+            failed = True
     else:
         print(f"Data directory already clean: {data_dir}")
 
     if log_file.exists():
-        log_file.unlink()
-        print(f"Removed collector log: {log_file}")
+        try:
+            log_file.unlink()
+            print(f"Removed collector log: {log_file}")
+        except PermissionError as exc:
+            print(
+                f"Could not delete '{log_file}' because a file is locked ({exc}). "
+                "Stop all running Trailytics services and try again.",
+                file=sys.stderr,
+            )
+            failed = True
 
-    return 0
+    return 1 if failed else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -346,6 +449,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for `trailytics`."""
+    _configure_console_encoding()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
